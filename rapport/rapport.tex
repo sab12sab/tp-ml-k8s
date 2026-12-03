@@ -641,16 +641,31 @@ Minikube sur ce runner :
 - uses: medyagh/setup-minikube@latest
 \end{lstlisting}
 
-Je construis ensuite les trois images directement dans le
-Minikube du runner. Avec \texttt{eval \$(minikube docker-env)},
-Docker parle au démon Docker de Minikube : je n'ai donc pas
-besoin de \texttt{minikube image load} ici, contrairement à mon PC.
+Ma première version construisait les images directement dans le
+Minikube du runner avec \texttt{eval \$(minikube docker-env)}.
+Cette CI est devenue rouge dès l'étape de build :
+\texttt{failed to inspect pulled image moby/buildkit:buildx-stable-1:
+404 page not found}. Le builder Buildx du runner ne sait pas
+parler au démon Docker de Minikube. Les étapes suivantes sont
+restées grises : la CI s'arrête à la première erreur.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{14-ci-rouge-buildx.png}
+  \caption{Première CI rouge : échec Buildx contre le Docker de Minikube.}
+\end{figure}
+
+J'ai donc corrigé l'étape : je construis les images avec le
+Docker normal du runner, puis je les charge dans Minikube, comme
+je le faisais à la main sur mon PC (Q1).
 
 \begin{lstlisting}
-eval $(minikube docker-env)
 docker build -t bc-trainer:1.0 app/trainer
 docker build -t bc-api:1.0 --build-arg APP_VERSION=1.0 app/api
 docker build -t bc-front:1.0 app/front
+minikube image load bc-trainer:1.0
+minikube image load bc-api:1.0
+minikube image load bc-front:1.0
 \end{lstlisting}
 
 Je recrée les Secrets Kubernetes depuis les secrets GitHub,
@@ -666,6 +681,121 @@ exécution : elle ne contient ni mon cluster ni mes images.
 Installer Minikube dessus me permet de tester un déploiement
 complet, comme en production, sans toucher à la stack qui tourne
 sur mon PC. Si ce test échoue, je le sais avant tout déploiement.
+\end{reponse}
+
+\begin{reponse}{Q27 -- Ma CI rouge venait-elle des secrets ?}
+Non. Sur la capture, l'étape rouge est « Construire les images
+dans Minikube », et les étapes « Créer les Secrets » et suivantes
+sont grises : elles n'ont jamais été exécutées. J'ai lu le log
+de l'étape en échec avant de corriger : c'était un problème de
+builder Docker, pas d'identifiants.
+\end{reponse}
+
+La deuxième exécution est verte en 3~min~54~s : installation de
+Minikube, construction et chargement des trois images, création
+des Secrets, déploiement complet (MinIO, Job d'entraînement,
+Redis, API, front) et test de fumée sur \texttt{/api/info}.
+Je sais donc que n'importe quel \texttt{push} casse ou non la
+stack entière, sans que je touche à mon cluster local.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{15-ci-verte.png}
+  \caption{CI n°2 verte : toutes les étapes de \texttt{test-stack} réussies.}
+\end{figure}
+
+\subsection{Le runner auto-hébergé}
+
+La CI tourne chez GitHub, mais mon Minikube est sur mon PC :
+un runner du cloud ne peut pas le joindre. J'ai donc installé le
+runner auto-hébergé de GitHub sur mon poste
+(\texttt{Settings} $\rightarrow$ \texttt{Actions} $\rightarrow$
+\texttt{Runners} $\rightarrow$ \texttt{New self-hosted runner},
+Windows x64). Je l'ai téléchargé et décompressé dans
+\texttt{C:\textbackslash actions-runner}, enregistré avec le
+jeton fourni par GitHub (\texttt{config.cmd}, réponses par
+défaut, sans le lancer comme service), puis démarré avec
+\texttt{run.cmd}. Il reste dans un terminal ouvert, à l'écoute
+des travaux : \texttt{Listening for Jobs}.
+
+Dans les réglages du dépôt, mon runner \texttt{SABRINE}
+apparaît en vert, à l'état \texttt{Idle} : il attend du travail.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{16-runner-idle.png}
+  \caption{Runner auto-hébergé \texttt{SABRINE} (Windows, x64) en ligne, état \texttt{Idle}.}
+\end{figure}
+
+\begin{reponse}{Q28 -- Pourquoi un runner auto-hébergé pour la CD ?}
+Parce que le déploiement doit atteindre \emph{mon} cluster
+Minikube, qui n'existe que sur mon PC et n'est pas accessible
+depuis Internet. Le runner cloud de la CI peut tester la stack
+sur un cluster jetable, mais seul un programme qui tourne chez
+moi peut faire \texttt{kubectl set image} sur mon cluster et
+tester \texttt{http://bc.local}.
+\end{reponse}
+
+\subsection{Le workflow CD : \texttt{cd.yml}}
+
+J'ai créé le fichier \texttt{.github/workflows/cd.yml}. Il ne se
+déclenche pas directement sur un \texttt{push} : il attend la fin
+du workflow \texttt{CI} sur la branche \texttt{main}
+(\texttt{workflow\_run}), et son job \texttt{deploy} ne démarre
+que si la conclusion de la CI est \texttt{success}. Il tourne
+sur mon runner : \texttt{runs-on: self-hosted}.
+
+Je construis l'image de l'API en la taguant avec l'identifiant
+du commit, \texttt{\$\{\{ github.sha \}\}}, puis je la charge
+dans mon Minikube, comme à la main. Je fais ensuite le rolling
+update de la partie B.4 : un nouveau Pod démarre avant que les
+anciens ne s'arrêtent (\texttt{maxSurge: 1},
+\texttt{maxUnavailable: 0}). Sur la diapo, la commande visait un
+conteneur nommé \texttt{bc-api} ; dans mon manifeste
+\texttt{06-api.yaml}, le conteneur s'appelle \texttt{api},
+j'ai donc adapté la commande :
+
+\begin{lstlisting}
+kubectl set image deployment/bc-api api=bc-api:${{ github.sha }}
+kubectl rollout status deployment/bc-api --timeout=180s
+\end{lstlisting}
+
+Je teste enfin l'Ingress avec
+\texttt{curl.exe -f http://bc.local/api/info}. Si une étape
+échoue après le début de la mise à jour, l'étape
+\texttt{Rollback si échec} exécute
+\texttt{kubectl rollout undo deployment/bc-api} : la version
+précédente revient automatiquement.
+
+Avant de pousser \texttt{cd.yml}, j'ai préparé le poste :
+runner démarré (\texttt{Listening for Jobs}), tunnel Minikube
+ouvert dans un terminal dédié, et vérification manuelle de la
+stack. Tous les Pods sont \texttt{1/1 Running} et
+\texttt{curl.exe -f http://bc.local/api/info} répond avec
+\texttt{app\_version 1.0} et les modèles \texttt{v1 (linear)} :
+l'Ingress fonctionne avant même le premier déploiement
+automatique.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{17-bc-local-avant-cd.png}
+  \caption{Contrôle manuel avant CD : Pods prêts et \texttt{bc.local} répond (v1).}
+\end{figure}
+
+\begin{reponse}{Q29 -- Pourquoi la CD attend-elle la CI ?}
+Parce que je ne veux déployer que du code qui a déjà prouvé,
+sur le cluster jetable de la CI, que toute la stack démarre et
+répond. Si la CI est rouge, le job \texttt{deploy} est ignoré
+grâce à la condition sur \texttt{workflow\_run.conclusion} :
+rien ne change sur mon PC.
+\end{reponse}
+
+\begin{reponse}{Q30 -- Le rollback remplace-t-il le test de fumée ?}
+Non, ils vont ensemble. Le test de fumée dit si le nouveau
+déploiement répond vraiment via l'Ingress ; le rollback est le
+filet de sécurité qui s'exécute quand ce test (ou le
+\texttt{rollout status}) échoue. Sans test, rien ne déclencherait
+le rollback au bon moment.
 \end{reponse}
 
 %=====================================================================
