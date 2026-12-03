@@ -10,12 +10,14 @@ jobs:
 
       - uses: medyagh/setup-minikube@latest
 
-      - name: Construire les images dans Minikube
+      - name: Construire les images et les charger dans Minikube
         run: |
-          eval $(minikube docker-env)
           docker build -t bc-trainer:1.0 app/trainer
           docker build -t bc-api:1.0 --build-arg APP_VERSION=1.0 app/api
           docker build -t bc-front:1.0 app/front
+          minikube image load bc-trainer:1.0
+          minikube image load bc-api:1.0
+          minikube image load bc-front:1.0
 
       - name: Créer les Secrets depuis GitHub
         run: |
