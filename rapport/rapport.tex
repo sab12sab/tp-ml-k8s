@@ -53,7 +53,7 @@
 }
 
 \title{\textbf{TP Kubernetes : déployer une stack ML « Breast Cancer »}\\[0.4em]
-\large Compte rendu -- Parties A et B}
+\large Compte rendu -- Parties A, B et C (CI/CD)}
 \author{Sabrine ESSADEQ\\ Cloud \& IA -- FSSM\\ Encadrant : Pr. Mohammed AMEKSA}
 \date{\today}
 
@@ -65,7 +65,7 @@
   \vspace*{3.5cm}
   {\LARGE\bfseries TP Kubernetes : déployer une stack ML « Breast Cancer »\par}
   \vspace{1.2cm}
-  {\Large Compte rendu -- Parties A et B\par}
+  {\Large Compte rendu -- Parties A, B et C (CI/CD)\par}
   \vspace{2.5cm}
   {\large Sabrine ESSADEQ\par}
   \vspace{0.6cm}
@@ -547,12 +547,134 @@ Celui de la v2 a DESIRED=0 mais reste grâce à
 \texttt{revisionHistoryLimit}, pour l'historique / un éventuel redo.
 \end{reponse}
 
+\newpage
+%=====================================================================
+\section{Partie C -- CI/CD avec GitHub Actions}
+%=====================================================================
+
+Dans les parties A et B, j'ai tout fait à la main : \texttt{docker build}
+et \texttt{minikube image load} pour les images, \texttt{kubectl apply}
+des manifestes dans l'ordre, les tests avec \texttt{test-api.ps1} et
+\texttt{curl}, puis \texttt{rollout status} / \texttt{rollout undo}
+pour la mise à jour v2. C'est lent et je peux me tromper d'ordre ou
+de version d'image.
+
+Dans cette partie, je transforme ces gestes manuels en un pipeline
+GitHub Actions sur mon dépôt \texttt{sab12sab/tp-ml-k8s} :
+une partie \textbf{CI} (\texttt{ci.yml}) qui teste toute la stack à
+chaque \texttt{push}, et une partie \textbf{CD} (\texttt{cd.yml})
+qui déploie ensuite sur mon PC.
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Dans le TP, à la main & Avec GitHub Actions \\
+\midrule
+\texttt{docker build} + \texttt{minikube image load} & étape build (\texttt{docker-env}, \texttt{image load}) \\
+\texttt{01-secrets.yaml} sur le poste & secrets GitHub, jamais dans Git \\
+8 \texttt{kubectl apply}, dans l'ordre & étape « Déployer la stack » \\
+\texttt{test-api.ps1}, \texttt{curl bc.local} & test de fumée à chaque push \\
+\texttt{rollout status}, \texttt{rollout undo} (B.4) & rolling update + rollback automatiques \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Les secrets GitHub}
+
+Avant d'écrire les workflows, j'ai créé les secrets du dépôt
+(\texttt{Settings} $\rightarrow$ \texttt{Secrets and variables}
+$\rightarrow$ \texttt{Actions} $\rightarrow$
+\texttt{New repository secret}) : \texttt{MINIO\_ACCESS\_KEY},
+\texttt{MINIO\_SECRET\_KEY} et \texttt{API\_KEY}. Je reprends les
+mêmes valeurs que celles du Secret du TP. Une fois enregistrés,
+GitHub n'affiche plus que les noms, jamais les valeurs.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{12-secrets-github.png}
+  \caption{Les trois secrets du dépôt GitHub (valeurs masquées).}
+\end{figure}
+
+J'ai ensuite retiré le fichier du suivi Git, sans le supprimer de
+mon poste, et je l'ai ajouté à \texttt{.gitignore} (avec
+\texttt{TP.png}) pour qu'il ne revienne jamais dans un commit :
+
+\begin{lstlisting}
+git rm --cached k8s/01-secrets.yaml
+git status
+\end{lstlisting}
+
+Dans \texttt{git status}, je vois \texttt{deleted: k8s/01-secrets.yaml}
+dans les changements indexés, \texttt{.gitignore} modifié, et le
+fichier secret n'apparaît plus dans les fichiers non suivis :
+\texttt{.gitignore} fonctionne.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\linewidth]{13-git-rm-secrets.png}
+  \caption{Retrait de \texttt{01-secrets.yaml} du suivi Git.}
+\end{figure}
+
+\begin{reponse}{Q25 -- Pourquoi des secrets GitHub ?}
+Parce qu'un Secret Kubernetes est seulement encodé en Base64
+(Q5) : si je laisse \texttt{01-secrets.yaml} dans Git, tout le
+monde peut décoder mes identifiants. Dans GitHub Actions, les
+valeurs sont stockées comme secrets du dépôt, elles sont masquées
+dans les logs, et le workflow recrée les Secrets Kubernetes au
+moment du déploiement. Je dois donc retirer
+\texttt{01-secrets.yaml} de Git et ne garder que ces trois noms.
+\end{reponse}
+
+\subsection{Le workflow CI : \texttt{ci.yml}}
+
+J'ai créé le fichier \texttt{.github/workflows/ci.yml}. Il se
+déclenche à chaque \texttt{push} et à chaque \texttt{pull\_request}.
+Son unique job, \texttt{test-stack}, tourne sur un runner GitHub
+\texttt{ubuntu-latest} : ce n'est pas mon PC, c'est une machine
+jetable fournie par GitHub.
+
+Je commence par récupérer le code et installer un vrai cluster
+Minikube sur ce runner :
+
+\begin{lstlisting}
+- uses: actions/checkout@v7
+- uses: medyagh/setup-minikube@latest
+\end{lstlisting}
+
+Je construis ensuite les trois images directement dans le
+Minikube du runner. Avec \texttt{eval \$(minikube docker-env)},
+Docker parle au démon Docker de Minikube : je n'ai donc pas
+besoin de \texttt{minikube image load} ici, contrairement à mon PC.
+
+\begin{lstlisting}
+eval $(minikube docker-env)
+docker build -t bc-trainer:1.0 app/trainer
+docker build -t bc-api:1.0 --build-arg APP_VERSION=1.0 app/api
+docker build -t bc-front:1.0 app/front
+\end{lstlisting}
+
+Je recrée les Secrets Kubernetes depuis les secrets GitHub,
+puis je déploie la stack dans le même ordre qu'à la main :
+ConfigMaps et MinIO, Job d'entraînement (j'attends qu'il soit
+\texttt{Complete}), Redis, API et front. Je termine par un test
+de fumée : si \texttt{curl -f http://localhost:8000/api/info}
+échoue, l'étape échoue et la CI devient rouge.
+
+\begin{reponse}{Q26 -- Pourquoi un Minikube jetable en CI ?}
+Parce que le runner GitHub est une machine neuve à chaque
+exécution : elle ne contient ni mon cluster ni mes images.
+Installer Minikube dessus me permet de tester un déploiement
+complet, comme en production, sans toucher à la stack qui tourne
+sur mon PC. Si ce test échoue, je le sais avant tout déploiement.
+\end{reponse}
+
 %=====================================================================
 \section{Conclusion}
 %=====================================================================
 
 J'ai déployé la stack jusqu'à \texttt{http://bc.local} (partie A),
 puis j'ai ajouté les sondes, le HPA, la config à chaud et le
-rolling update / rollback (partie B).
+rolling update / rollback (partie B). Je l'ai ensuite automatisée
+avec un pipeline GitHub Actions (partie C).
 
 \end{document}
